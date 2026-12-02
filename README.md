@@ -1,47 +1,110 @@
 # dsh-auto-route
 
-零 token 启发式**自动模型路由**插件：简单任务自动切弱模型省 token，复杂任务自动升强模型保质量。
+零 token 启发式自动模型路由（DeepSeek Harness / DSH 插件）。
 
-## 怎么工作
+按消息难度把请求自动分到不同档位（trivial / weak / strong / grok / vision），每档一条「候选链」，链上按顺序取第一个健康的 provider；某个 provider 欠费 / 挂掉时自动顺延到下一个，全程不额外消耗 token 分类。用户手动在模型选择器里选模型时，路由自动让路、永久停止接管该会话。
 
-| 环节 | 机制 |
-| --- | --- |
-| 分类时机 | 每条真人用户消息入队时（`agent/inbox/inserted`，先于 prompt 组装），零 token 启发式打分 |
-| 路由生效 | `agent/request` 监听器以 `{prepend:true}` 插到队头，对请求配置做最终覆盖（本机 0.2.1-rc.x 专属机制，与 GitHub master 的 `agent.model.select()` 不同） |
-| 切换提示 | 模型变化时自动追加上官方同款 `[model changed: ...]` 会话通知 |
-| 用户优先 | 用户在界面手动选模型 → 插件立即让路，本会话永久停止自动路由 |
-| 只分类真人输入 | 工具结果、合成注入、子 agent 委托（`source.kind !== 'user'`）不参与分类 |
+## 特性
 
-## 默认配置
-
-```yaml
-- id: dsh-auto-route
-  name: dsh-auto-route
-  config:
-    enabled: true
-    threshold: 1        # 得分 >= threshold → strong，否则 weak
-    weakProvider: deepseek-account
-    weakModel: deepseek-flash
-    weakEffort: low     # 省 token：弱模型用低推理档
-    strongProvider: deepseek-account
-    strongModel: deepseek-v4-pro
-    strongEffort: ~     # undefined = 用适配器默认
-```
-
-## 打分规则（零 token，刻意保守）
-
-- **+分（偏强模型）**：长消息（>400 字符 +3，>800 +4）、代码块、报错/排查/修复关键词、复杂任务动词（重构/设计/实现/分析/优化…）、多任务编号（1. 2. 3.）、图片/文件附件
-- **-分（偏弱模型）**：短消息（<40 字符）、寒暄、简单翻译、短百科问答、纯标点
-- 宁可在长/难任务上误升强模型，也不在简单任务上误升——省 token 的前提是不翻车
+- **零 token 分类**：纯本地正则 + 长度 + 附件类型启发式打分，不调用 LLM 分类，不烧 token。
+- **五档候选链**：`trivial`（寒暄/极短）、`weak`（日常）、`strong`（代码/重构/报错排查）、`grok`（财务/法律/医疗/长文档）、`vision`（图片）。
+- **多 provider 容灾**：每档一条链，按顺序取第一个健康的；余额耗尽或请求失败立即冷却该 provider 并顺延，同一条消息后续 step 也会按最新健康度重新挑。
+- **主动探针**：对有 `baseURL` 的 provider（如 OpenRouter / TeleAI）发 8-token 的 `ping`，周期判断可用性与余额；原生 provider（如 `deepseek-account`）无探针，交由 `llm/retry` 事件判定。
+- **用户让路**：检测到用户在模型选择器里手动选了模型，该会话立即停止接管。
+- **切换通知**：发生故障转移时，注入官方同款 `[model changed: …]` 提示，交接边界清晰。
 
 ## 安装
 
-1. `package.json` 的 dependencies 加 `"dsh-auto-route": "link:<本目录绝对路径>"`，`dsh.profile.bundles` 追加 `"dsh-auto-route"`
-2. `cordis.patch.yml` 追加上述配置条目（想用默认值可只写 `id` + `name`）
-3. 重启 DSH
+把本目录链接 / 复制进 DSH 的插件目录，或打包成 npm bundle 安装（`dsh.bundle.patch` 指向 `./cordis.patch.yml`）。装载后在 DSH 里启用即可，配置在 `cordis.patch.yml` 顶部 `config:` 下。
 
-## 已知边界
+## 配置
 
-- 首次请求（会话尚无 request header）不追加切换通知（与官方行为一致）
-- 模型切换从「下一条用户消息」生效；进行中的 turn 内不打断
-- 子 agent 不路由（默认跟随各自会话配置），避免干扰并行子任务
+全部在 `cordis.patch.yml` 的 `dsh-auto-route` 条目 `config:` 下。
+
+| 键 | 默认 | 说明 |
+|---|---|---|
+| `enabled` | `true` | 总开关 |
+| `threshold` | `1` | `classifyScore >= threshold` 判为 strong |
+| `trivialScore` | `-2` | `classifyScore <= trivialScore` 判为 trivial |
+| `probeIntervalMs` | `600000` | 探针周期（10 分钟） |
+| `probeTimeoutMs` | `10000` | 单次探针超时 |
+| `cooldownMs` | `900000` | 失败后冷却时长（15 分钟） |
+| `credentialsPath` | `~/.dsh/.credentials.yaml` | DSH 凭据文件路径，provider 的 `apiKeyEnv` 从这里读值（也接受同名进程环境变量） |
+| `providers` | `{}` | 探针参数：`name -> { baseURL, apiKeyEnv, probeModel }` |
+| `chains` | `{}` | 档位候选链，见下 |
+
+### `providers`
+
+只有带 `baseURL` 的 provider 会被主动探测（探针直接 `POST {baseURL}/chat/completions`）。`apiKeyEnv` 是凭据文件里的键名；`probeModel` 是探针用的廉价模型。
+
+```yaml
+providers:
+  openrouter:
+    baseURL: https://openrouter.ai/api/v1
+    apiKeyEnv: OPENROUTER_API_KEY
+    probeModel: x-ai/grok-4.3
+  teleai:
+    baseURL: https://api-maas.teleai.com.cn/v1
+    apiKeyEnv: TELEAI_API_KEY
+    probeModel: Xing4.0-29B-A4B
+```
+
+原生 provider（如 `deepseek-account`）没有 `baseURL`，不主动探测，故障靠 `llm/retry` 事件判冷却。
+
+### `chains`
+
+每档一条候选链，元素为 `{ provider, model, effort }`，`effort` 可选（映射到 `reasoningEffort`）。按顺序取第一个健康的，全挂则仍取第一个硬试。
+
+```yaml
+chains:
+  trivial:
+    - provider: teleai
+      model: Xing4.0-29B-A4B
+    - provider: deepseek-account
+      model: deepseek-flash
+      effort: low
+  weak:
+    - provider: teleai
+      model: Xing4.1-Preview
+    - provider: deepseek-account
+      model: deepseek-flash
+      effort: low
+  strong:
+    - provider: deepseek-account
+      model: deepseek-v4-pro
+      effort: high
+    - provider: openrouter
+      model: openai/gpt-6.1-terra
+  grok:
+    - provider: openrouter
+      model: x-ai/grok-4.7
+    - provider: openrouter
+      model: google/gemini-4-neon
+  vision:
+    - provider: openrouter
+      model: x-ai/grok-4.7
+    - provider: openrouter
+      model: google/gemini-4-neon
+```
+
+未配置 `chains` 时，回退到旧的单档字段（`weakProvider/weakModel/…`、`strongProvider/strongModel/…` 等）自动组装，保证向后兼容。
+
+## 分档规则
+
+- **vision**：消息含图片附件。
+- **grok**：消息含文件/文档附件，或命中财务/法律/医疗/金融等专业领域关键词。
+- **strong**：`classifyScore >= threshold`（长文本、代码块、报错词、重构/实现/测试等工程词、多条目列表都加分）。
+- **trivial**：`classifyScore <= trivialScore`（纯寒暄、纯标点、极短句减分）。
+- **weak**：其余。
+
+## 工作原理
+
+1. 用户消息入队时，`agent/inbox/inserted` 里分类得档位，`pickRoute` 选出该档第一个健康候选。
+2. `agent/request`（prepend）在最终生效前覆盖 `provider` / `model` / `reasoningEffort`；每步都按当前健康度重挑一次，同一条消息中途 provider 挂了也能顺延。
+3. `llm/retry` 事件把失败 provider 立即冷却，`classifyFailure` 归类 quota / auth / unavailable。
+4. 探针周期刷新健康度；`agent/pre-step` 在真实切换时注入 `[model changed: …]` 通知；`system-prompt/assemble` 同步 `{provider}` `{model}` 变量。
+5. 检测到用户手动选模型 → `userOverride`，该会话永久停止接管。
+
+## License
+
+MIT

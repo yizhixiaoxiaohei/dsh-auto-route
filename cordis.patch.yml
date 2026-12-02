@@ -1,0 +1,70 @@
+# dsh-auto-route bundle layer（官方 insert 语法）
+# 2026-12-02：多模型候选链 + 余额/故障自动转移。
+- insert:
+    - id: dsh-auto-route
+      name: dsh-auto-route
+      config:
+        enabled: true
+        threshold: 1
+        trivialScore: -2
+        probeIntervalMs: 600000
+        probeTimeoutMs: 10000
+        cooldownMs: 900000
+
+        # 探针用：provider -> 基址 + 凭据变量名（没有 baseURL 的原生 provider 不探）
+        providers:
+          teleai:
+            baseURL: https://api-maas.teleai.com.cn/v1
+            apiKeyEnv: TELEAI_API_KEY
+            probeModel: Xing4.0-29B-A4B
+          openrouter:
+            baseURL: https://openrouter.ai/api/v1
+            apiKeyEnv: OPENROUTER_API_KEY
+            probeModel: x-ai/grok-4.3
+
+        # 每档一条候选链：按顺序取第一个健康的；挂了/欠费就顺延下一个
+        chains:
+          trivial:
+            - provider: teleai
+              model: Xing4.0-29B-A4B
+            - provider: deepseek-account
+              model: deepseek-flash
+              effort: low
+          weak:
+            - provider: teleai
+              model: Xing4.1-Preview
+            - provider: teleai
+              model: TeleChat3-438B-A24B
+            - provider: deepseek-account
+              model: deepseek-flash
+              effort: low
+            - provider: openrouter
+              model: z-ai/glm-5.4
+          strong:
+            - provider: deepseek-account
+              model: deepseek-v4-pro
+              effort: high
+            - provider: openrouter
+              model: x-ai/grok-4.7
+            - provider: openrouter
+              model: openai/gpt-6.1-terra
+            - provider: teleai
+              model: TeleChat3-438B-A24B
+          grok:
+            - provider: openrouter
+              model: x-ai/grok-4.7
+            - provider: deepseek-account
+              model: deepseek-v4-pro
+              effort: high
+            - provider: teleai
+              model: TeleChat3-438B-A24B
+            - provider: openrouter
+              model: google/gemini-4-neon
+          vision:
+            - provider: openrouter
+              model: x-ai/grok-4.7
+            - provider: deepseek-account
+              model: deepseek-v4-pro
+              effort: high
+            - provider: openrouter
+              model: google/gemini-4-neon
