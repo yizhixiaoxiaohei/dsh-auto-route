@@ -1,5 +1,6 @@
 # dsh-auto-route bundle layer（官方 insert 语法）
 # 2026-12-02：多模型候选链 + 余额/故障自动转移。
+# 2026-12-04：修复 NO_ADAPTER——teleai/openrouter 已补回 llm-pi-ai.providers，teleai 加回弱档主力。
 - insert:
     - id: dsh-auto-route
       name: dsh-auto-route
@@ -10,19 +11,27 @@
         probeIntervalMs: 600000
         probeTimeoutMs: 10000
         cooldownMs: 900000
+        balanceThresholdUsd: 1
 
-        # 探针用：provider -> 基址 + 凭据变量名（没有 baseURL 的原生 provider 不探）
+        # 探针用：provider -> 基址 + 凭据变量名（没有 baseURL 的原生 provider 不探；balanceEndpoint 可选，余额低于阈值即冷却）
         providers:
           teleai:
             baseURL: https://api-maas.teleai.com.cn/v1
             apiKeyEnv: TELEAI_API_KEY
-            probeModel: Xing4.0-29B-A4B
+            probeModel: Xing4.1-Preview
           openrouter:
             baseURL: https://openrouter.ai/api/v1
             apiKeyEnv: OPENROUTER_API_KEY
             probeModel: x-ai/grok-4.3
+            balanceEndpoint: https://openrouter.ai/api/v1/credits
 
-        # 每档一条候选链：按顺序取第一个健康的；挂了/欠费就顺延下一个
+        # 每档一条候选链：按顺序取第一个健康的；挂了/欠费/余额快用完就顺延下一个
+        # 2026-12-04：剔除 region-blocked（gpt-6.1-terra/gemini-4-neon 实测 403），
+        #            换入实测可用的 Grok 4.7 / Qwen3.8 Max / Kimi K3.1 Pro。
+        # 2026-12-05：grok-4.20-multi-agent 全部端点不支持 tools（OpenRouter 多 agent
+        #            编排专用变体，客户端发 tools 必 404），三档链首位置全部换成 grok-4.7。
+        # 2026-12-06：minimax 无 MINIMAX_API_KEY 凭据，探针与三档链项全部摘除；
+        #            拿到 key 后按 .bak-upgrade-rc5-20261206 备份恢复即可。
         chains:
           trivial:
             - provider: teleai
@@ -47,7 +56,9 @@
             - provider: openrouter
               model: x-ai/grok-4.7
             - provider: openrouter
-              model: openai/gpt-6.1-terra
+              model: qwen/qwen3.8-max
+            - provider: openrouter
+              model: moonshotai/kimi-k3.1-pro
             - provider: teleai
               model: TeleChat3-438B-A24B
           grok:
@@ -56,15 +67,11 @@
             - provider: deepseek-account
               model: deepseek-v4-pro
               effort: high
-            - provider: teleai
-              model: TeleChat3-438B-A24B
             - provider: openrouter
-              model: google/gemini-4-neon
+              model: moonshotai/kimi-k3.1-pro
           vision:
             - provider: openrouter
               model: x-ai/grok-4.7
             - provider: deepseek-account
               model: deepseek-v4-pro
               effort: high
-            - provider: openrouter
-              model: google/gemini-4-neon

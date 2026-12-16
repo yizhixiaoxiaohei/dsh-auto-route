@@ -10,12 +10,15 @@
  *   1) llm/retry 事件（provider + failure）→ 真实请求失败立即冷却该 provider；
  *   2) 后台主动探针（每 probeIntervalMs 一次，1~8 token 的 ping 请求）→ 提前发现
  *      余额耗尽 / key 失效 / 服务不可用，不用等用户踩坑。
- * - agent/request 监听器以 {prepend:true} 插到队头（最外层），对 next()
- *   返回值做最终覆盖，击败控制器 installModelSelection 的旧快照覆盖。
+ * - 模型选择在 agent/inbox/inserted 阶段通过 agent.model.select() 记录，
+ *   先于 prompt 组装与 step preparation；agent/request 不再改 provider/model/effort。
  * - agent/pre-step 监听器（prepend）在模型变化时追加上官方同款
  *   [model changed: ...] 会话通知。
- * - 用户手动在界面选择模型（modelSelection 投影 pending 非空）→ 立即让路，
- *   本会话永久停止自动路由（尊重用户显式接管）。
+ * - 用户显式接管优先：根级监听 session/event('model/selection')，凡不是本插件
+ *   自己 select() 写入的选择（界面选模型 / /model / 外部 select）→ 立即锁定
+ *   本会话，永久停止自动路由；恢复/分叉/重建的会话若已有 recorded selection
+ *   （modelSelection 投影 lastUsed/pending 非空）同样锁定，不再改动用户模型。
+ *   只有从未记录过选择的空白新会话才参与自动路由。
  * - 非真人输入（工具结果、合成注入、子 agent 委托等）不参与分类；
  *   真人输入 = source.kind 'user'（GUI 输入）或 'user-rpc'（外部 RPC 注入）。
  *
@@ -49,7 +52,13 @@ const DEFAULTS = {
   probeTimeoutMs: 10000,
   /** 失败后的冷却时长（毫秒），默认 15 分钟。 */
   cooldownMs: 900000,
-  /** provider 探针参数：name -> { baseURL, apiKeyEnv, probeModel } */
+  /** 恢复/分叉/重建的旧会话若已有模型选择记录，是否直接锁定不再自动路由。 */
+  lockResumedSessions: true,
+  /** in-flight 预算耗尽（402 in_flight_budget）的短冷却（毫秒），默认 30 秒。 */
+  inflightCooldownMs: 30000,
+  /** 余额低于该美元值（provider 配了 balanceEndpoint 时）视为「快用完」，冷却并顺延。 */
+  balanceThresholdUsd: 1,
+  /** provider 探针参数：name -> { baseURL, apiKeyEnv, probeModel, balanceEndpoint? } */
   providers: {},
   /** 档位 -> 候选链：[{ provider, model, effort }] */
   chains: {},
@@ -248,6 +257,7 @@ function classifyFailure(failure) {
     failure?.error?.code, failure?.error?.message, failure?.error?.status,
   ].filter((v) => v !== undefined && v !== null).join(' ').toLowerCase()
 
+  if (/in[ _-]?flight|in_flight_budget|in-flight/.test(text)) return 'inflight'
   if (/quota|balance|insufficient|credit|billing|欠费|余额|额度/.test(text)) return 'quota'
   if (/\b401\b|\b403\b|unauthor|invalid[ _-]?api[ _-]?key|api key|forbidden|authentication/.test(text)) return 'auth'
   if (/\b402\b|\b429\b|rate[ _-]?limit|too many requests|overloaded/.test(text)) return 'quota'
@@ -281,7 +291,11 @@ export function apply(ctx, rawConfig) {
   }
   const markUnhealthy = (provider, reason) => {
     if (!provider) return
-    health.set(provider, { ok: false, reason, at: Date.now(), until: Date.now() + config.cooldownMs })
+    // in-flight 预算耗尽（402 in_flight_budget）是瞬时并发限流，短冷却即可；
+    // 余额耗尽 / 欠费 / 认证失败才是长冷却。
+    const isInflight = String(reason).startsWith('inflight')
+    const ms = isInflight ? config.inflightCooldownMs : config.cooldownMs
+    health.set(provider, { ok: false, reason, at: Date.now(), until: Date.now() + ms })
   }
   const markHealthy = (provider) => {
     if (!provider) return
@@ -297,6 +311,42 @@ export function apply(ctx, rawConfig) {
     return { route, degraded: chosen === undefined }
   }
 
+  /** 余额探测：provider 配了 balanceEndpoint 时查余额。
+   *  支持 OpenRouter /credits 形态 { data: { total_credits, total_usage } }（单位美元）
+   *  与 /key 形态 { data: { limit, usage } }（limit null = 无上限）。
+   *  返回 'ok' | 'low-balance' | 'unknown'。 */
+  const checkBalance = async (pcfg, key) => {
+    if (!pcfg.balanceEndpoint) return 'unknown'
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), config.probeTimeoutMs)
+    try {
+      const response = await fetch(pcfg.balanceEndpoint, {
+        headers: { Authorization: 'Bearer ' + key },
+        signal: controller.signal,
+      })
+      if (!response.ok) return 'unknown'
+      const data = await response.json()
+      const d = data && data.data ? data.data : (data || {})
+      const total = Number(d.total_credits)
+      const usage = Number(d.total_usage)
+      if (Number.isFinite(total) && Number.isFinite(usage)) {
+        const remaining = total - usage
+        return remaining <= config.balanceThresholdUsd ? 'low-balance' : 'ok'
+      }
+      if (d.limit === null) return 'ok'
+      const limit = Number(d.limit)
+      const used = Number(d.usage)
+      if (Number.isFinite(limit) && Number.isFinite(used)) {
+        return (limit - used) <= config.balanceThresholdUsd ? 'low-balance' : 'ok'
+      }
+      return 'unknown'
+    } catch {
+      return 'unknown'
+    } finally {
+      clearTimeout(timer)
+    }
+  }
+
   /** 主动探针：用 1~8 token 的 ping 判断 provider 是否可用 / 余额是否耗尽。 */
   const probeProvider = async (provider) => {
     const pcfg = providerConfig[provider]
@@ -308,6 +358,14 @@ export function apply(ctx, rawConfig) {
     if (!key) {
       markUnhealthy(provider, 'no-credential')
       return
+    }
+    // 余额优先：配了 balanceEndpoint 的 provider 先查余额，快用完就冷却顺延（不必等请求失败）
+    if (pcfg.balanceEndpoint) {
+      const bal = await checkBalance(pcfg, key)
+      if (bal === 'low-balance') {
+        markUnhealthy(provider, 'low-balance')
+        return
+      }
     }
     const model = pcfg.probeModel ?? (chains.weak ?? []).find((c) => c.provider === provider)?.model
       ?? (chains.strong ?? []).find((c) => c.provider === provider)?.model
@@ -368,20 +426,136 @@ export function apply(ctx, rawConfig) {
     if (typeof probeTimer.unref === 'function') probeTimer.unref()
   } catch {}
 
-  /** agentId -> { tier, route, degraded, userOverride } */
+  /**
+   * agentId -> { sessionId, tier, route, applied, degraded, userOverride, selfSelecting }
+   * 用户显式选区（界面 / /model / 任何第三方 select）后 userOverride 置 true，本会话永久停止自动路由。
+   */
   const states = new Map()
+  /** sessionId -> state，供根级 session/event 监听器按会话定位状态。 */
+  const sessionStates = new Map()
 
-  ctx.on('agent/disposed', ({ agent }) => {
-    states.delete(agent?.id)
+  function sameSelection(a, b) {
+    if (!a || !b || !sameRoute(a, b)) return false
+    return (a.reasoningEffort ?? undefined) === (b.reasoningEffort ?? undefined)
+  }
+
+  function readModelSelectionState(agent) {
+    try {
+      const projections = ctx.sessionProjections
+        ?? (typeof ctx.get === 'function' ? ctx.get('sessionProjections') : undefined)
+      const state = projections?.stateOf?.(agent?.session, 'modelSelection')
+      return state && typeof state === 'object' ? state : undefined
+    } catch {
+      return undefined
+    }
+  }
+
+  /** 标记用户手动接管：清掉路由状态，本会话之后不再自动切换。 */
+  function markManual(state) {
+    if (!state || state.userOverride) return
+    state.userOverride = true
+    state.tier = undefined
+    state.route = undefined
+    state.degraded = false
+  }
+
+  /**
+   * 直接监听会话的 model/selection 事件：只要不是本插件自己 select() 写入的，
+   * 就说明用户（或外部）显式选了模型 → 立即永久让路。
+   * 这覆盖了「用户选的模型恰好等于当前路由」「重启/恢复后状态是新的」等
+   * 单靠 pending/current 对比会漏判的情况。
+   */
+  ctx.on('session/event', (session, event) => {
+    if (!event || event.type !== 'model/selection') return
+    const sessionId = session?.id ?? session?.sessionId
+    const state = sessionStates.get(sessionId)
+    if (!state || state.selfSelecting) return
+    markManual(state)
   })
 
-  ctx.on('agent/created', ({ agent }) => {
-    const state = { tier: undefined, route: undefined, degraded: false, userOverride: false }
-    states.set(agent.id, state)
+  ctx.on('agent/disposed', ({ agent }) => {
+    const state = states.get(agent?.id)
+    states.delete(agent?.id)
+    if (state) {
+      if (state.sessionId !== undefined) sessionStates.delete(state.sessionId)
+      else if (agent?.session?.id !== undefined) sessionStates.delete(agent.session.id)
+    }
+  })
 
-    // 1) 真人用户消息入队时分类（inbox/inserted 先于 assemble 与 pre-step）
+  /** 在 step preparation 之前记录模型选择；只在路由变化时调用 select。 */
+  function applyRouteSelection(agent, state) {
+    if (state.userOverride || state.route === undefined) return
+    const current = agent.model?.current?.()
+    if (current && sameSelection(current, state.route)) {
+      state.applied = { ...current }
+      return
+    }
+    try {
+      // 本插件自己的 select 会触发 session/event('model/selection')，必须屏蔽掉，
+      // 否则会被误判为用户手动接管。
+      state.selfSelecting = true
+      try {
+        agent.model.select(state.route)
+      } finally {
+        state.selfSelecting = false
+      }
+      state.applied = { ...state.route }
+    } catch {}
+  }
+
+  /**
+   * 手动接管检测（兜底，与 session/event 监听器互补）：
+   * 1) 会话投影 pending 存在且不等于本插件上次记录的选择（含 effort）→ 用户刚选过；
+   * 2) 当前模型与本插件上次 apply 的选择不一致 → 用户或别处改过。
+   *
+   * 必须在改模型之前调用（agent/inbox/inserted 最前面），
+   * 因为 select() 一旦覆盖，pending 就变成路由自己的选择，再也分辨不出来。
+   */
+  function isManualTakeover(agent, state) {
+    if (state.userOverride) return true
+    try {
+      const pending = readModelSelectionState(agent)?.pending
+      if (pending && pending.provider && pending.model) {
+        if (!state.applied || !sameSelection(pending, state.applied)) {
+          markManual(state)
+          return true
+        }
+      }
+    } catch {}
+    const current = agent.model?.current?.()
+    if (state.applied && current && !sameRoute(current, state.applied)) {
+      markManual(state)
+      return true
+    }
+    return false
+  }
+
+  ctx.on('agent/created', ({ agent }) => {
+    const state = {
+      sessionId: agent?.session?.id ?? agent?.session?.sessionId,
+      tier: undefined,
+      route: undefined,
+      applied: undefined,
+      degraded: false,
+      userOverride: false,
+      selfSelecting: false,
+    }
+    states.set(agent.id, state)
+    if (state.sessionId !== undefined) sessionStates.set(state.sessionId, state)
+
+    // 0) 恢复/分叉/重建的会话：会话里已经记录了模型选择（lastUsed 或 pending），
+    //    说明这是用户之前选过的模型（或上一次已路由的结果），本会话一律不再自动接管。
+    //    只有从未记录过选择的空白新会话才允许自动路由。
+    //    lockResumedSessions=false 时不锁定（旧会话继续参与自动路由）。
+    const initial = readModelSelectionState(agent)
+    if (config.lockResumedSessions !== false && initial && (initial.pending || initial.lastUsed)) {
+      markManual(state)
+    }
+
+    // 1) 真人用户消息入队时分类，并在组装/pre-step 前记录模型选择
     agent.ctx.on('agent/inbox/inserted', ({ message }) => {
-      if (state.userOverride) return
+      // 先看用户有没有手动改过模型；改过就整条消息都不再自动路由
+      if (isManualTakeover(agent, state)) return
       if (!message || message.role !== 'user') return
       if (message.source?.kind !== 'user' && message.source?.kind !== 'user-rpc') return
       const text = extractText(message.content)
@@ -391,13 +565,19 @@ export function apply(ctx, rawConfig) {
       state.tier = tier
       state.route = picked.route
       state.degraded = picked.degraded
+      applyRouteSelection(agent, state)
     })
 
-    // 2) 请求配置最终覆盖（prepend = 队头最外层，修改最终生效）
-    agent.ctx.on('agent/request', async (_payload, next) => {
-      const resolved = await next()
-      if (state.userOverride) return resolved
-      // 每步都按当前健康度重新挑一次：同一条消息后续 step 遇到 provider 挂了也能顺延
+    // 2) pre-step 前再次按当前健康度挑选；选择必须早于 step preparation 捕获。
+    agent.ctx.on('agent/pre-step', async (payload, next) => {
+      const { agent: subject, messages, signal, step, modelSelection } = payload
+      const decision = await next()
+      if (decision.kind === 'reject' || signal.aborted) return decision
+
+      // 手动接管（界面里选过模型）→ 本会话不再自动换模型
+      if (isManualTakeover(subject, state)) return decision
+
+      // 同一条消息后续 step 遇到 provider 挂了也重新顺延；新选择作用于下一个未准备的步骤。
       if (state.tier !== undefined) {
         const picked = pickRoute(state.tier)
         if (picked) {
@@ -405,47 +585,30 @@ export function apply(ctx, rawConfig) {
           state.degraded = picked.degraded
         }
       }
-      if (state.route === undefined) return resolved
-      const { reasoningEffort: _inheritedEffort, ...withoutInheritedEffort } = resolved
-      return {
-        ...withoutInheritedEffort,
-        provider: state.route.provider,
-        model: state.route.model,
-        ...(state.route.reasoningEffort === undefined ? {} : { reasoningEffort: state.route.reasoningEffort }),
-      }
-    }, { prepend: true })
+      if (state.route === undefined) return decision
 
-    // 3) 切换通知 + 用户手动选择让路（prepend 保证最终 decision 含我们的 notice）
-    agent.ctx.on('agent/pre-step', async (payload, next) => {
-      const { agent: subject, messages, signal, step } = payload
-      const decision = await next()
-      if (decision.kind === 'reject' || signal.aborted) return decision
-
-      try {
-        const projection = ctx.sessionProjections?.stateOf?.(subject.session, 'modelSelection')
-        if (projection && projection.pending !== null && projection.pending !== undefined) {
-          state.userOverride = true
-          return decision
-        }
-      } catch {}
-
-      if (state.userOverride || state.route === undefined) return decision
-      if (decision.kind === 'reject' || signal?.aborted) return decision
-      if (decision.messages.length === 0 && (step === 1 || messages.length > 0)) return decision
-
-      const previous = subject.session.requestHeader()?.config
-      if (previous === undefined || sameRoute(previous, state.route)) return decision
+      const prepared = modelSelection ?? subject.model?.current?.()
+      const previous = subject.session.requestHeader()?.config ?? prepared
       const reason = state.degraded ? 'failover' : undefined
+      const shouldNotice = previous !== undefined && !sameRoute(previous, state.route)
+
+      // 若当前准备步骤仍固定在旧路由，先记录新选择；它将在下一次准备时生效。
+      applyRouteSelection(subject, state)
+
+      if (!shouldNotice) return decision
+      if (decision.messages.length === 0 && (step === 1 || messages.length > 0)) return decision
       return {
         ...decision,
         messages: [...decision.messages, switchNotice(previous, state.route, reason)],
       }
     }, { prepend: true })
 
-    // 4) 组装变量纠正：system prompt 里的 provider/model 变量随路由走
-    agent.ctx.on('system-prompt/assemble', async (_assembly, _context, next) => {
+    // 3) 组装变量纠正：system prompt 里的 provider/model 变量随已选路由走。
+    agent.ctx.on('system-prompt/assemble', async (assembly, context, next) => {
       const assembled = await next()
       if (state.userOverride || state.route === undefined || assembled === undefined) return assembled
+      const selected = context?.modelSelection ?? agent.model?.current?.()
+      if (!selected || !sameRoute(selected, state.route)) return assembled
       return {
         ...assembled,
         variables: {

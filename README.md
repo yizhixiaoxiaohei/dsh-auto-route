@@ -10,7 +10,7 @@
 - **五档候选链**：`trivial`（寒暄/极短）、`weak`（日常）、`strong`（代码/重构/报错排查）、`grok`（财务/法律/医疗/长文档）、`vision`（图片）。
 - **多 provider 容灾**：每档一条链，按顺序取第一个健康的；余额耗尽或请求失败立即冷却该 provider 并顺延，同一条消息后续 step 也会按最新健康度重新挑。
 - **主动探针**：对有 `baseURL` 的 provider（如 OpenRouter / TeleAI）发 8-token 的 `ping`，周期判断可用性与余额；原生 provider（如 `deepseek-account`）无探针，交由 `llm/retry` 事件判定。
-- **用户让路**：检测到用户在模型选择器里手动选了模型，该会话立即停止接管。
+- **用户让路（最高优先级）**：任何显式选模型都会被识别并让路——模型选择器 / `/model` 命令 / 其他插件调用 `model.select`（直接监听会话 `model/selection` 事件，本插件自己的切换会被排除）；即使所选模型恰好等于当前路由、或只改了 reasoning effort 也会锁定。恢复 / 分叉 / 重建的旧会话若已有模型选择记录，同样视为用户选择、不再自动切换。只有从未记录过模型选择的空白新会话才会自动路由。锁定后本会话永久不再切换模型。
 - **切换通知**：发生故障转移时，注入官方同款 `[model changed: …]` 提示，交接边界清晰。
 
 ## 安装
@@ -29,6 +29,7 @@
 | `probeIntervalMs` | `600000` | 探针周期（10 分钟） |
 | `probeTimeoutMs` | `10000` | 单次探针超时 |
 | `cooldownMs` | `900000` | 失败后冷却时长（15 分钟） |
+| `lockResumedSessions` | `true` | 恢复/分叉/重建的旧会话若已有模型选择记录，直接锁定不再自动路由；设为 `false` 则旧会话继续参与自动路由 |
 | `credentialsPath` | `~/.dsh/.credentials.yaml` | DSH 凭据文件路径，provider 的 `apiKeyEnv` 从这里读值（也接受同名进程环境变量） |
 | `providers` | `{}` | 探针参数：`name -> { baseURL, apiKeyEnv, probeModel }` |
 | `chains` | `{}` | 档位候选链，见下 |
@@ -103,7 +104,7 @@ chains:
 2. `agent/request`（prepend）在最终生效前覆盖 `provider` / `model` / `reasoningEffort`；每步都按当前健康度重挑一次，同一条消息中途 provider 挂了也能顺延。
 3. `llm/retry` 事件把失败 provider 立即冷却，`classifyFailure` 归类 quota / auth / unavailable。
 4. 探针周期刷新健康度；`agent/pre-step` 在真实切换时注入 `[model changed: …]` 通知；`system-prompt/assemble` 同步 `{provider}` `{model}` 变量。
-5. 检测到用户手动选模型 → `userOverride`，该会话永久停止接管。
+5. 用户手动选模型（`session/event` 的 `model/selection`，非本插件写入）→ 立即置 `userOverride`，该会话永久停止接管；恢复 / 分叉的旧会话在创建时若已有模型选择记录（`lockResumedSessions` 默认 `true`），同样直接锁定；`agent/inbox/inserted` 与 `agent/pre-step` 里的投影 `pending` 对比作为兜底。插件自身的 `select()` 用 `selfSelecting` 标记屏蔽，不会被误判成用户接管。
 
 ## License
 
